@@ -67,6 +67,7 @@ MAX_PER_USER = int(os.getenv("MAX_PER_USER", "2"))   # درخواست همزما
 DL_THREADS = int(os.getenv("DL_THREADS", "4"))       # اتصال موازی برای هر دانلود
 MAX_DURATION = int(os.getenv("MAX_DURATION", "7200"))  # ثانیه
 LONG_VIDEO_SEC = int(os.getenv("LONG_VIDEO_SEC", "3600"))  # بالاتر از این، مستقیم سراغ 480p
+STUCK_TIMEOUT = int(os.getenv("STUCK_TIMEOUT", "300"))  # بعد این‌قدر ثانیه گیرکردن، بی‌صدا بی‌خیال می‌شود
 LIMIT = (1900 if API_SERVER else 49) * 1024 * 1024  # سقف حجم آپلود
 CACHE_DB = os.getenv("CACHE_DB", "cache.db")
 ARIA2C = shutil.which("aria2c")
@@ -79,6 +80,7 @@ log = logging.getLogger("simfa")
 
 SEM = asyncio.Semaphore(MAX_PARALLEL)
 PENDING: dict[str, tuple[str, str, Message]] = {}
+CHAT_LOCKS: dict[int, asyncio.Lock] = {}
 PENDING_TS: dict[str, float] = {}
 HEAVY = asyncio.Semaphore(MAX_HEAVY)
 INFLIGHT: dict[str, asyncio.Future] = {}
@@ -118,7 +120,11 @@ def is_story(url: str, plat: str) -> bool:
     return plat == "instagram" and "/stories/" in urlparse(url).path
 
 
-NEEDS_ASK = {"youtube", "instagram", "tiktok", "pinterest", "x"}  # پلتفرم‌هایی که ممکن است ویدیو بدهند
+NEEDS_ASK = {"youtube"}  # فقط یوتیوب این سؤال را دارد؛ بقیه مستقیم ارسال می‌شوند
+
+
+def is_short(url: str) -> bool:
+    return "/shorts/" in urlparse(url).path
 
 
 def clean_url(url: str, plat: str) -> str:
@@ -236,9 +242,10 @@ def _ydl_base(outdir: str) -> dict:
         "no_warnings": True,
         "noplaylist": True,
         "concurrent_fragment_downloads": DL_THREADS,
-        "retries": 5,
-        "fragment_retries": 5,
-        "socket_timeout": 20,
+        "retries": 2,
+        "fragment_retries": 3,
+        "extractor_retries": 1,
+        "socket_timeout": 15,
         "nopart": True,         # می‌نویسد روی فایل نهایی مستقیم؛ یک کپی اضافه کمتر = سریع‌تر
         "http_chunk_size": 10 * 1024 * 1024,
         "restrictfilenames": True,
@@ -277,12 +284,13 @@ def _probe_duration(url: str) -> int:
     """فقط مدت‌زمان را سبک می‌خواند (بدون حل چالش جاوااسکریپت/دانلود) تا سریع تصمیم بگیریم."""
     try:
         opts = _ydl_base("/tmp")
-        opts["skip_download"] = True
+        opts.update(skip_download=True, retries=0, fragment_retries=0, extractor_retries=0,
+                    socket_timeout=8)
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=False, process=False)
         return int((info or {}).get("duration") or 0)
     except Exception:
-        return 0
+        return 0  # اگه این پروبِ سبک هم جواب نداد، بی‌خیالش می‌شویم و لادرِ معمولی را امتحان می‌کنیم
 
 
 def ytdlp_video(url: str, outdir: str) -> Result:
@@ -493,8 +501,12 @@ def spotify_track(url: str, outdir: str) -> Result:
     if SPOTIFY_ID and SPOTIFY_SECRET:
         # بدون --use-official-api این دو مقدار اصلاً نادیده گرفته می‌شوند
         cmd += ["--client-id", SPOTIFY_ID, "--client-secret", SPOTIFY_SECRET, "--use-official-api"]
-    proc = subprocess.run(cmd, cwd=outdir, capture_output=True, text=True,
-                          timeout=1200 if is_album else 300, env=subprocess_env())
+    budget = 45 if not is_album else min(1200, 45 * 10)  # حداکثر ~۴۵ ثانیه به ازای هر آهنگ
+    try:
+        proc = subprocess.run(cmd, cwd=outdir, capture_output=True, text=True,
+                              timeout=budget, env=subprocess_env())
+    except subprocess.TimeoutExpired:
+        raise UserError("🎵 این آهنگ پیدا نشد (جست‌وجو بیش از حد طول کشید).") from None
     mp3s = sorted(Path(outdir).glob("*.mp3"), key=natural_key)
     if not mp3s:
         log.info("spotdl failed even with youtube-music/youtube/soundcloud fallback: %s",
@@ -591,6 +603,11 @@ _NETWORK_HINTS = (
 
 def friendly_error(e: Exception, plat: str, url: str = "") -> str:
     s = str(e).lower()
+    if plat == "youtube" and any(k in s for k in (
+        "sign in to confirm", "not a bot", "confirm you", "precondition check failed",
+    )):
+        return ("🤖 یوتیوب این سرور را به‌عنوان ربات شناسایی کرده و دانلود را مسدود کرده.\n"
+                "ادمین ربات باید فایل کوکی از یک اکانت گوگل واقعی (COOKIES_FILE) تنظیم کند.")
     if plat == "instagram" and is_story(url, plat) and not COOKIES:
         return ("🔒 دیدن استوری — حتی از یک اکانت عمومی — در اینستاگرام فقط با ورود به حساب ممکن است.\n"
                 "ادمین ربات باید فایل کوکی (COOKIES_FILE) را تنظیم کند.")
@@ -638,6 +655,13 @@ def pending_add(url: str, plat: str, message: Message) -> str:
     PENDING[req_id] = (url, plat, message)
     PENDING_TS[req_id] = now
     return req_id
+
+
+def chat_lock(chat_id: int) -> asyncio.Lock:
+    lock = CHAT_LOCKS.get(chat_id)
+    if lock is None:
+        lock = CHAT_LOCKS[chat_id] = asyncio.Lock()
+    return lock
 
 
 def mp3_keyboard(vid: str) -> InlineKeyboardMarkup:
@@ -766,6 +790,11 @@ async def deliver(msg: Message, items: list, caption: str, kb=None) -> list[dict
 
 # ───────────────────────────── منطق اصلی ─────────────────────────────
 async def process(message: Message, url: str, plat: str) -> None:
+    async with chat_lock(message.chat.id):  # به ترتیب همون چت، یکی‌یکی
+        await _process(message, url, plat)
+
+
+async def _process(message: Message, url: str, plat: str) -> None:
     key = f"{plat}:{clean_url(url, plat)}"
 
     cached = cache_get(key)
@@ -808,7 +837,7 @@ async def process(message: Message, url: str, plat: str) -> None:
     try:
         sem = HEAVY if plat in ("spotify", "soundcloud") else SEM
         async with sem:
-            res = await asyncio.to_thread(fetch, url, plat, tmp)
+            res = await asyncio.wait_for(asyncio.to_thread(fetch, url, plat, tmp), STUCK_TIMEOUT)
         caption = make_caption(res.caption) if res.caption else make_caption("")
         items = res.items
         if res.cover:  # اول کاور (به‌صورت عکس)، بعد موزیک
@@ -819,6 +848,12 @@ async def process(message: Message, url: str, plat: str) -> None:
         await status.delete()
     except UserError as e:
         await status.edit_text(str(e))
+    except asyncio.TimeoutError:
+        log.warning("timed out (>%ss), giving up silently: %s", STUCK_TIMEOUT, url)
+        try:
+            await status.delete()
+        except TelegramAPIError:
+            pass
     except Exception as e:  # noqa: BLE001
         log.exception("failed %s", url)
         try:
@@ -835,19 +870,21 @@ async def process(message: Message, url: str, plat: str) -> None:
 
 async def process_audio_first(message: Message, url: str, plat: str) -> None:
     """صدای لینک را (اگر داشت) اول به‌صورت MP3 می‌فرستد، بعد ویدیوی اصلی را هم می‌فرستد.
-    اگر پست اصلاً صدا/ویدیو نداشت (مثلاً آلبوم عکس بود)، این مرحله را بی‌سروصدا رد می‌کند."""
-    tmp = tempfile.mkdtemp(prefix="simfa_aud_")
-    try:
-        async with HEAVY:
-            res = await asyncio.to_thread(ytdlp_audio, url, tmp)
-        it = res.items[0]
-        caption = f"🎵 {it.performer} – {it.title}".strip(" –") if it.performer or it.title else ""
-        await deliver(message, res.items, caption)
-    except Exception:  # noqa: BLE001
-        log.info("audio-first skipped for %s (probably no audio track)", url)
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
-    await process(message, url, plat)
+    اگر پست اصلاً صدا/ویدیو نداشت (مثلاً آلبوم عکس بود)، این مرحله را بی‌سروصدا رد می‌کند.
+    هر دو مرحله زیر یک قفلِ چت انجام می‌شوند تا لینکِ بعدیِ همان چت وسط این دو تا نیاید."""
+    async with chat_lock(message.chat.id):
+        tmp = tempfile.mkdtemp(prefix="simfa_aud_")
+        try:
+            async with HEAVY:
+                res = await asyncio.wait_for(asyncio.to_thread(ytdlp_audio, url, tmp), STUCK_TIMEOUT)
+            it = res.items[0]
+            caption = f"🎵 {it.performer} – {it.title}".strip(" –") if it.performer or it.title else ""
+            await deliver(message, res.items, caption)
+        except Exception:  # noqa: BLE001
+            log.info("audio-first skipped for %s (probably no audio track)", url)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        await _process(message, url, plat)
 
 
 async def process_mp3(call: CallbackQuery, vid: str) -> None:
@@ -866,13 +903,19 @@ async def process_mp3(call: CallbackQuery, vid: str) -> None:
     tmp = tempfile.mkdtemp(prefix="simfa_")
     try:
         async with HEAVY:
-            res = await asyncio.to_thread(ytdlp_audio, url, tmp)
+            res = await asyncio.wait_for(asyncio.to_thread(ytdlp_audio, url, tmp), STUCK_TIMEOUT)
         caption = f"🤖 @{BOT_USERNAME}" if BOT_USERNAME else ""
         records = await deliver(msg, res.items, caption)
         cache_put(key, {"items": records})
         await status.delete()
     except UserError as e:
         await status.edit_text(str(e))
+    except asyncio.TimeoutError:
+        log.warning("mp3 timed out (>%ss), giving up silently: %s", STUCK_TIMEOUT, vid)
+        try:
+            await status.delete()
+        except TelegramAPIError:
+            pass
     except Exception as e:  # noqa: BLE001
         log.exception("mp3 failed %s", vid)
         await status.edit_text(friendly_error(e, "youtube"))
@@ -1013,15 +1056,12 @@ async def main() -> None:
             if not plat:
                 continue
             found = True
-            if plat in NEEDS_ASK and not is_story(u, plat):
+            if plat in NEEDS_ASK and not is_short(u):
                 req_id = pending_add(u, plat, m)
-                await m.reply(
-                    f"لینک {PLATFORM_NAMES[plat]} است — چی می‌خوای؟",
-                    reply_markup=ask_keyboard(req_id),
-                )
+                await m.reply("ویدیو می‌خوای یا اول MP3 صداش؟", reply_markup=ask_keyboard(req_id))
             else:  # استوری، اسپاتیفای، ساندکلود: مستقیم
                 asyncio.create_task(process(m, u, plat))
-        if not found:
+        if not found and m.chat.type == "private":
             await m.answer("🔗 یک لینک از یوتیوب، اینستاگرام، تیک‌تاک، پینترست، ایکس، اسپاتیفای یا ساندکلود بفرست.")
 
     @dp.callback_query(F.data.startswith("dl:"))
