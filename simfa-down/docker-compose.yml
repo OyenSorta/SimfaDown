@@ -1,0 +1,14 @@
+services:
+  simfa-down:
+    build: .
+    container_name: simfa-down
+    restart: always          # هر وقت افتاد یا سرور ریبوت شد، خودش بالا می‌آید
+    env_file: .env
+    cpus: 1.0                # سقف مصرف پردازنده (یک هسته)
+    mem_limit: 768m          # سقف مصرف رم
+    cpu_shares: 256          # اولویت پایین‌تر از سرویس‌های دیگر (وی‌پی‌ان)
+    volumes:
+      - ./data:/data
+      - ./data/ytdlp-cache:/root/.cache/yt-dlp   # کش استخراج‌گر؛ ری‌استارت را سریع‌تر می‌کند
+    environment:
+      CACHE_DB: /data/cache.db
