@@ -13,4 +13,5 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY bot.py .
 
 # موقع هر بار بالا آمدن، دانلودرها آپدیت می‌شوند (سایت‌ها مدام تغییر می‌کنند)
-CMD ["sh", "-c", "pip install -q -U 'yt-dlp[default]' gallery-dl spotdl; python bot.py"]
+# deezspot فقط وقتی نصب می‌شود که DEEZER_ARL تنظیم شده باشد (دانلود سریع‌تر اسپاتیفای از دیزر)
+CMD ["sh", "-c", "pip install -q -U 'yt-dlp[default]' gallery-dl spotdl; if [ -n \"$DEEZER_ARL\" ]; then pip install -q deezspot || true; fi; python bot.py"]
