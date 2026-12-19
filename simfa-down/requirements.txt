@@ -6,3 +6,6 @@ gallery-dl
 spotdl
 mutagen
 Pillow
+arabic-reshaper
+python-bidi
+emoji

@@ -7,31 +7,27 @@ Send a link, get the original content back.
 from __future__ import annotations
 
 import asyncio
-import difflib
 import html
 import json
 import logging
-import math
 import os
 import re
 import shutil
-import signal
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from urllib.parse import parse_qs, urlencode, urlparse
-from urllib.request import ProxyHandler, Request, build_opener
+from urllib.parse import parse_qs, urlparse
 
 import yt_dlp
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
+from aiogram.client.telegram import TelegramAPIServer
 from aiogram.enums import ChatAction, ParseMode
 from aiogram.exceptions import TelegramAPIError, TelegramNetworkError, TelegramRetryAfter
 from aiogram.filters import Command, CommandObject, CommandStart
@@ -50,7 +46,10 @@ from dotenv import load_dotenv
 from mutagen.easyid3 import EasyID3
 from mutagen.id3 import ID3
 from mutagen.mp3 import MP3
-from PIL import Image
+import arabic_reshaper
+import emoji as emoji_lib
+from bidi.algorithm import get_display
+from PIL import Image, ImageDraw, ImageFont
 
 load_dotenv()
 
@@ -61,29 +60,27 @@ SEED_USERS = {int(x) for x in os.getenv("ALLOWED_USERS", "").replace(" ", "").sp
 SEED_CHATS = {int(x) for x in os.getenv("ALLOWED_CHATS", "").replace(" ", "").split(",") if x}
 PROXY = os.getenv("PROXY") or None                  # پروکسی فقط برای اتصال به تلگرام
 DOWNLOAD_PROXY = os.getenv("DOWNLOAD_PROXY") or None  # پروکسی برای دانلود از سایت‌ها
+API_SERVER = os.getenv("API_SERVER") or None        # Local Bot API (برای فایل تا ۲ گیگ)
 COOKIES = os.getenv("COOKIES_FILE") or None         # کوکی اینستاگرام/ایکس (اختیاری)
 SPOTIFY_ID = os.getenv("SPOTIFY_CLIENT_ID") or None
 SPOTIFY_SECRET = os.getenv("SPOTIFY_CLIENT_SECRET") or None
-DEEZER_ARL = (os.getenv("DEEZER_ARL") or "").strip() or None  # کوکی arl دیزر (اختیاری)
 MAX_PARALLEL = int(os.getenv("MAX_PARALLEL", "3"))   # دانلود همزمان کلی
 MAX_HEAVY = int(os.getenv("MAX_HEAVY", "1"))         # تبدیل صوت (MP3/اسپاتیفای/ساندکلود) همزمان
 MAX_PER_USER = int(os.getenv("MAX_PER_USER", "2"))   # درخواست همزمان هر کاربر
-<<<<<<< HEAD
 DL_THREADS = int(os.getenv("DL_THREADS", "4"))       # اتصال موازی برای هر دانلود
 MAX_DURATION = int(os.getenv("MAX_DURATION", "7200"))  # ثانیه
 LONG_VIDEO_SEC = int(os.getenv("LONG_VIDEO_SEC", "3600"))  # بالاتر از این، مستقیم سراغ 480p
 STUCK_TIMEOUT = int(os.getenv("STUCK_TIMEOUT", "300"))  # بعد این‌قدر ثانیه گیرکردن، بی‌صدا بی‌خیال می‌شود
 LIMIT = (1900 if API_SERVER else 49) * 1024 * 1024  # سقف حجم آپلود
-=======
-DL_THREADS = int(os.getenv("DL_THREADS", "8"))       # اتصال موازی برای هر دانلود
-JOB_TIMEOUT = int(os.getenv("JOB_TIMEOUT", "600"))   # سقف هر دانلود/ساخت فایل (ثانیه)
-SPOTIFY_TIMEOUT = int(os.getenv("SPOTIFY_TIMEOUT", "45"))  # سقف پیدا کردن یک آهنگ اسپاتیفای
-# سقف آپلود تلگرام (بدون سرور محلی Bot API): ۴۹ مگابایت
-MAX_FILE_MB = float(os.getenv("MAX_FILE_MB", "49"))
-LIMIT = int(MAX_FILE_MB * 1024 * 1024)
->>>>>>> 36b80ceee0f0ed219777f188d98411d1c8fb231a
 CACHE_DB = os.getenv("CACHE_DB", "cache.db")
 ARIA2C = shutil.which("aria2c")
+
+GIF_SEM = asyncio.Semaphore(int(os.getenv("GIF_PARALLEL", "2")))  # جدا از صف دانلود
+GIF_MAX_SIDE = 480     # بزرگ‌ترین ضلع گیف خروجی؛ کوچک و سریع نگهش می‌دارد
+GIF_VIDEO_SEC = 15     # حداکثر طول ویدیوی ورودی که تبدیل می‌شود
+GIF_PHOTO_SEC = 3      # طول گیفِ ساخته‌شده از یک عکس ثابت
+FONT_TEXT = "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf"
+FONT_EMOJI = "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf"  # فقط در اندازهٔ ثابت ۱۰۹px موجوده
 
 logging.basicConfig(
     level=logging.INFO,
@@ -98,8 +95,6 @@ PENDING_TS: dict[str, float] = {}
 HEAVY = asyncio.Semaphore(MAX_HEAVY)
 INFLIGHT: dict[str, asyncio.Future] = {}
 USER_ACTIVE: dict[int, int] = {}
-CHAT_LOCKS: dict[int, asyncio.Lock] = {}
-DZ_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="deezer")
 BOT_USERNAME = ""
 
 # ───────────────────────────── پلتفرم‌ها ─────────────────────────────
@@ -135,45 +130,21 @@ def is_story(url: str, plat: str) -> bool:
     return plat == "instagram" and "/stories/" in urlparse(url).path
 
 
-<<<<<<< HEAD
 NEEDS_ASK = {"youtube"}  # فقط یوتیوب این سؤال را دارد؛ بقیه مستقیم ارسال می‌شوند
 
 
 def is_short(url: str) -> bool:
     return "/shorts/" in urlparse(url).path
-=======
-def is_short_or_reel(url: str, plat: str) -> bool:
-    """ویدیوی کوتاه/عمودی: شورت یوتیوب یا ریلز اینستاگرام."""
-    path = urlparse(url).path.lower()
-    if plat == "youtube":
-        return "/shorts/" in path
-    if plat == "instagram":
-        return "/reel" in path
-    return False
-
-
-def needs_choice(url: str, plat: str) -> bool:
-    """فقط لینک ویدیوی یوتیوب (نه شورت) سوال ویدیو/MP3 می‌گیرد."""
-    return plat == "youtube" and not is_short_or_reel(url, plat)
->>>>>>> 36b80ceee0f0ed219777f188d98411d1c8fb231a
 
 
 def clean_url(url: str, plat: str) -> str:
     """لینک را برای کش یکسان می‌کند (حذف پارامترهای ردیابی)."""
     p = urlparse(url)
     if plat == "youtube":
-        host = (p.hostname or "").lower()
         vid = parse_qs(p.query).get("v", [None])[0]
         if vid:
             return f"https://www.youtube.com/watch?v={vid}"
-        parts = [x for x in p.path.split("/") if x]
-        if "youtu.be" in host and parts:
-            return f"https://www.youtube.com/watch?v={parts[0]}"
-        if len(parts) >= 2 and parts[0] == "shorts":
-            return f"https://www.youtube.com/shorts/{parts[1]}"
-        if len(parts) >= 2 and parts[0] in ("live", "embed", "v"):
-            return f"https://www.youtube.com/watch?v={parts[1]}"
-        return f"https://{host}{p.path}"
+        return f"https://{p.hostname}{p.path}"
     return f"https://{p.hostname}{p.path}".rstrip("/")
 
 
@@ -238,7 +209,7 @@ class UserError(Exception):
 
 @dataclass
 class Item:
-    kind: str            # video | audio | photo | animation | document
+    kind: str            # video | audio | photo | document
     path: Path
     title: str = ""
     performer: str = ""
@@ -261,7 +232,7 @@ AUDIO_EXT = {".mp3", ".m4a", ".opus", ".ogg"}
 
 
 def subprocess_env() -> dict:
-    """پروکسی دانلود را برای ابزارهایی که از requests/urllib استفاده می‌کنند هم اعمال می‌کند."""
+    """پروکسی دانلود را برای ابزارهایی که از requests/urllib استفاده می‌کنند (spotdl، gallery-dl) هم اعمال می‌کند."""
     env = os.environ.copy()
     if DOWNLOAD_PROXY:
         env["HTTP_PROXY"] = env["HTTPS_PROXY"] = env["ALL_PROXY"] = DOWNLOAD_PROXY
@@ -273,107 +244,30 @@ def natural_key(p: Path):
     return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", p.name)]
 
 
-def run_cmd(cmd: list[str], timeout: float, cwd: str | None = None) -> tuple[int, str, str]:
-    """اجرای یک دستور با مهلت سخت؛ در صورت تایم‌اوت کل پروسه (و فرزندانش) کشته می‌شود."""
-    kwargs: dict = dict(stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=cwd,
-                        env=subprocess_env(), encoding="utf-8", errors="replace")
-    if os.name != "nt":
-        kwargs["start_new_session"] = True
-    proc = subprocess.Popen(cmd, **kwargs)
-    try:
-        out, err = proc.communicate(timeout=max(1.0, timeout))
-    except subprocess.TimeoutExpired:
-        try:
-            if os.name != "nt":
-                os.killpg(proc.pid, signal.SIGKILL)
-            else:
-                proc.kill()
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            proc.communicate(timeout=5)
-        except Exception:  # noqa: BLE001
-            pass
-        raise TimeoutError(f"command timed out after {timeout:.0f}s")
-    return proc.returncode, out or "", err or ""
-
-
-# ───────────────────────────── ابزار FFmpeg ─────────────────────────────
-def ffprobe_duration(path: Path) -> float:
-    try:
-        code, out, _ = run_cmd(
-            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
-             "-of", "default=nw=1:nk=1", str(path)], timeout=20)
-        return float(out.strip()) if code == 0 and out.strip() else 0.0
-    except Exception:  # noqa: BLE001
-        return 0.0
-
-
-def split_file(path: Path, limit: int, max_parts: int = 24) -> list[Path] | None:
-    """فایل بزرگ‌تر از سقف را بدون انکود (stream copy، تقریباً بی‌فشار روی سرور) تکه‌تکه می‌کند."""
-    size = path.stat().st_size
-    if size <= limit:
-        return [path]
-    dur = ffprobe_duration(path)
-    if dur <= 0:
-        return None
-    est = math.ceil(size / (limit * 0.85))
-    if est > max_parts:
-        return None
-    seg = max(1.0, dur / est * 0.92)
-    parts_dir = path.parent / (path.stem + "_parts")
-    for _ in range(2):
-        shutil.rmtree(parts_dir, ignore_errors=True)
-        parts_dir.mkdir(parents=True, exist_ok=True)
-        try:
-            run_cmd([
-                "ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(path),
-                "-map", "0", "-c", "copy", "-f", "segment",
-                "-segment_time", f"{seg:.2f}", "-reset_timestamps", "1",
-                str(parts_dir / f"part_%03d{path.suffix}"),
-            ], timeout=120)
-        except Exception:  # noqa: BLE001
-            log.info("split failed for %s", path, exc_info=True)
-            return None
-        parts = sorted((p for p in parts_dir.iterdir() if p.is_file() and p.stat().st_size > 0),
-                       key=natural_key)
-        if parts and all(p.stat().st_size <= limit for p in parts):
-            return parts
-        seg *= 0.7
-    shutil.rmtree(parts_dir, ignore_errors=True)
-    return None
-
-
 # ───────────────────────────── دانلودرها (در thread اجرا می‌شوند) ─────────────────────────────
 def _ydl_base(outdir: str) -> dict:
     o = {
         "outtmpl": f"{outdir}/%(id)s.%(ext)s",
         "quiet": True,
         "no_warnings": True,
-        "noprogress": True,
         "noplaylist": True,
         "concurrent_fragment_downloads": DL_THREADS,
-<<<<<<< HEAD
         "retries": 2,
         "fragment_retries": 3,
         "extractor_retries": 1,
         "socket_timeout": 15,
         "nopart": True,         # می‌نویسد روی فایل نهایی مستقیم؛ یک کپی اضافه کمتر = سریع‌تر
         "http_chunk_size": 10 * 1024 * 1024,
-=======
-        "retries": 3,
-        "fragment_retries": 3,
-        "socket_timeout": 15,
-        "nopart": True,
->>>>>>> 36b80ceee0f0ed219777f188d98411d1c8fb231a
         "restrictfilenames": True,
+        "match_filter": yt_dlp.utils.match_filter_func(f"duration<?{MAX_DURATION}"),
     }
     if COOKIES:
         o["cookiefile"] = COOKIES
     if DOWNLOAD_PROXY:
         o["proxy"] = DOWNLOAD_PROXY
     if ARIA2C:
-        # چند اتصال موازی به هر فایل: بیشترین اثر روی سرعت
+        # چند اتصال موازی به هر فایل: بیشترین اثر روی سرعت، مخصوصاً وقتی CDN سایت هر
+        # اتصال را محدود می‌کند (اینستاگرام/تیک‌تاک) یا پهنای باند سرور محدود است.
         o["external_downloader"] = "aria2c"
         o["external_downloader_args"] = {
             "default": ["-x", str(DL_THREADS), "-s", str(DL_THREADS), "-k", "1M",
@@ -397,10 +291,9 @@ def _files_of(entry: dict) -> list[str]:
 
 
 def _probe_duration(url: str) -> int:
-    """فقط مدت‌زمان را سبک می‌خواند تا سریع تصمیم بگیریم."""
+    """فقط مدت‌زمان را سبک می‌خواند (بدون حل چالش جاوااسکریپت/دانلود) تا سریع تصمیم بگیریم."""
     try:
         opts = _ydl_base("/tmp")
-<<<<<<< HEAD
         opts.update(skip_download=True, retries=0, fragment_retries=0, extractor_retries=0,
                     socket_timeout=8)
         with yt_dlp.YoutubeDL(opts) as ydl:
@@ -408,205 +301,60 @@ def _probe_duration(url: str) -> int:
         return int((info or {}).get("duration") or 0)
     except Exception:
         return 0  # اگه این پروبِ سبک هم جواب نداد، بی‌خیالش می‌شویم و لادرِ معمولی را امتحان می‌کنیم
-=======
-        opts["skip_download"] = True
-        opts["socket_timeout"] = 10
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(url, download=False, process=False)
-        return int((info or {}).get("duration") or 0)
-    except Exception:  # noqa: BLE001
-        return 0
->>>>>>> 36b80ceee0f0ed219777f188d98411d1c8fb231a
-
-
-def _fmt_size(f: dict, duration: int) -> int | None:
-    """حجم تخمینی یک فرمت به بایت (از filesize یا بیت‌ریت × مدت)."""
-    size = f.get("filesize") or f.get("filesize_approx")
-    if size:
-        return int(size)
-    tbr = f.get("tbr")
-    if not tbr:
-        br = f.get("bitrate") or f.get("abr")
-        tbr = (br / 1000) if br else 0
-    if tbr and duration > 0:
-        return int(float(tbr) * 1000 / 8 * duration)
-    return None
-
-
-def _min_dim(f: dict) -> int:
-    w, h = int(f.get("width") or 0), int(f.get("height") or 0)
-    if w and h:
-        return min(w, h)
-    return h or w
-
-
-def _is_mp4_video(f: dict) -> bool:
-    return (f.get("vcodec") or "").startswith(("avc1", "h264")) and f.get("ext") == "mp4"
-
-
-def _pick_formats(info: dict, max_h: int, limit: int | None,
-                  prefer_small: bool = False) -> tuple[str | None, dict | None, dict | None]:
-    """بهترین فرمت ویدیو با کیفیت <= max_h که (اگر limit داده شود) در سقف حجم جا شود."""
-    formats = [f for f in (info.get("formats") or []) if f.get("format_id")]
-    if not formats:
-        return (f"best[height<={max_h}]/best" if limit is None else None), None, None
-    duration = int(info.get("duration") or 0)
-    auds = [f for f in formats
-            if (f.get("acodec") or "none") not in ("none", "")
-            and (f.get("vcodec") or "none") in ("none", "")]
-    auds.sort(key=lambda f: (
-        f.get("ext") in ("m4a", "mp4"),
-        f.get("abr") or f.get("tbr") or 0,
-    ), reverse=True)
-    aud = auds[0] if auds else None
-    asize = _fmt_size(aud, duration) if aud else 0
-    budget = int(limit * 0.93) if limit else None
-    vids = [f for f in formats
-            if (f.get("vcodec") or "none") not in ("none", "")
-            and _min_dim(f) and _min_dim(f) <= max_h]
-    if prefer_small:
-        vids.sort(key=lambda f: (-_min_dim(f), f.get("tbr") or 0))
-    else:
-        vids.sort(key=lambda f: (_min_dim(f), _is_mp4_video(f), f.get("tbr") or 0), reverse=True)
-    best_any = vids[0] if vids else None
-    for f in vids:
-        progressive = (f.get("acodec") or "none") not in ("none", "")
-        fsize = _fmt_size(f, duration)
-        if fsize is None:
-            continue
-        need = fsize if progressive else fsize + asize
-        if budget is not None and need > budget:
-            continue
-        if progressive or not aud:
-            return f["format_id"], f, None
-        return f"{f['format_id']}+{aud['format_id']}", f, aud
-    if budget is not None:
-        return None, None, None
-    if best_any is None:
-        return None, None, None
-    progressive = (best_any.get("acodec") or "none") not in ("none", "")
-    if progressive or not aud:
-        return best_any["format_id"], best_any, None
-    return f"{best_any['format_id']}+{aud['format_id']}", best_any, aud
-
-
-def _transcode_to_fit(src: Path, out: Path, duration: float, limit: int,
-                      width: int, height: int) -> bool:
-    """ویدیو را با کیفیت ۴۸۰p و بیت‌ریت کنترل‌شده دوباره انکود می‌کند تا زیر سقف جا شود."""
-    if duration <= 0:
-        duration = ffprobe_duration(src)
-    if duration <= 0:
-        return False
-    audio_kbps = 96 if duration <= 3600 else 64
-    total_kbps = limit * 8 / duration / 1000
-    v_kbps = int(total_kbps - audio_kbps - 8)
-    if v_kbps < 80:  # حتی با کیفیت خیلی پایین هم جا نمی‌شود
-        return False
-    if not width or not height:
-        width, height = 1280, 720
-    scale = None
-    if min(width, height) > 480:
-        scale = "480:-2" if height > width else "-2:480"
-    cmd = [
-        "ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(src),
-        "-map", "0:v:0", "-map", "0:a:0?",
-        "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
-        "-b:v", f"{v_kbps}k", "-maxrate", f"{int(v_kbps * 1.25)}k",
-        "-bufsize", f"{v_kbps * 2}k",
-        "-c:a", "aac", "-b:a", f"{audio_kbps}k", "-ac", "2",
-        "-movflags", "+faststart", "-threads", "2",
-    ]
-    if scale:
-        cmd += ["-vf", f"scale={scale}"]
-    cmd.append(str(out))
-    try:
-        code, _out, err = run_cmd(cmd, timeout=max(300.0, min(3600.0, duration * 2)))
-    except Exception:  # noqa: BLE001
-        log.info("transcode failed for %s", src, exc_info=True)
-        return False
-    if code != 0 or not out.exists() or out.stat().st_size == 0:
-        log.info("transcode failed (%s): %s", code, (err or "")[-300:])
-        return False
-    return True
-
-
-def _download_video_entry(entry: dict, src_url: str, outdir: str) -> Item | None:
-    """یک ویدیو در بالاترین کیفیتی که زیر سقف تلگرام جا شود (کف ۴۸۰p)؛ اگر نشد None."""
-    duration = int(entry.get("duration") or 0)
-    title = entry.get("title") or ""
-    target = entry.get("webpage_url") or src_url
-    selector, vf, af = None, None, None
-    for max_h in (720, 480):
-        selector, vf, af = _pick_formats(entry, max_h, LIMIT)
-        if selector:
-            break
-    if not selector:
-        # هیچ فرمت آماده‌ای از پیش زیر سقف نیست: کم‌حجم‌ترین ۴۸۰p را می‌گیریم و انکود می‌کنیم
-        selector, vf, af = _pick_formats(entry, 480, None, prefer_small=True)
-    if not selector:
-        return None
-    opts = _ydl_base(outdir)
-    opts.update({
-        "format": selector,
-        "merge_output_format": "mp4",
-        "outtmpl": f"{outdir}/%(id)s.%(ext)s",
-        "postprocessor_args": {"merger": ["-movflags", "+faststart"]},
-    })
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        dl = ydl.extract_info(target, download=True)
-    files = [Path(fp) for de in _entries(dl) for fp in _files_of(de)]
-    p = next((x for x in files if x.exists() and x.stat().st_size > 0), None)
-    if p is None:
-        return None
-    w = int((vf or {}).get("width") or (dl or {}).get("width") or 0)
-    h = int((vf or {}).get("height") or (dl or {}).get("height") or 0)
-    if not duration:
-        duration = int((dl or {}).get("duration") or 0)
-    if p.stat().st_size > LIMIT:
-        out = p.with_name(p.stem + ".480p.mp4")
-        ok = _transcode_to_fit(p, out, duration, int(LIMIT * 0.92), w, h)
-        p.unlink(missing_ok=True)
-        if not ok:
-            return None
-        p = out
-        if p.stat().st_size > LIMIT:
-            p.unlink(missing_ok=True)
-            return None
-        if not w or not h:
-            w, h = 480, 270
-        if w >= h:
-            h = min(h, 480)
-        else:
-            w = min(w, 480)
-    return Item("video", p, title=title, duration=duration, width=w, height=h)
 
 
 def ytdlp_video(url: str, outdir: str) -> Result:
-    """ویدیو: کیفیت را تا زیر ۵۰ مگ کم می‌کند ولی از ۴۸۰p پایین‌تر نمی‌رود؛ اگر نشد رد می‌کند."""
-    for f in Path(outdir).glob("*"):
-        if f.is_file():
+    """ویدیو با بهترین کیفیتی که زیر سقف حجم بگنجد (بدون انکود مجدد؛ صدا همیشه بهترین کیفیت)."""
+    last_err: Exception | None = None
+    ladder = (1080, 720, 480, 360, 240)
+    if _probe_duration(url) > LONG_VIDEO_SEC:
+        # ویدیوی طولانی: رفتن مستقیم سراغ 480 هم سریع‌تر است (تلاش‌های بی‌فایده را حذف می‌کند)
+        # هم تضمین می‌کند حجم زیر سقف تلگرام بماند؛ کیفیت صدا دست نمی‌خورد.
+        ladder = (480, 360, 240)
+    for max_h in ladder:
+        for f in Path(outdir).glob("*"):
             f.unlink(missing_ok=True)
-    probe = _ydl_base(outdir)
-    probe.update({"skip_download": True})
-    with yt_dlp.YoutubeDL(probe) as ydl:
-        info = ydl.extract_info(url, download=False)
-    entries = _entries(info)
-    res = Result()
-    skipped = False
-    for e in entries:
-        item = _download_video_entry(e, url, outdir)
-        if item is None:
-            skipped = True
-            continue
-        res.items.append(item)
-        res.caption = res.caption or (e.get("title") or "")
-        if e.get("id") and "youtu" in url and not res.vid:
-            res.vid = str(e["id"])
-    if not res.items:
-        if skipped:
-            raise UserError("⛔ این ویدیو حتی با کیفیت ۴۸۰p هم بیشتر از ۵۰ مگابایت است و فرستاده نشد.")
-        raise UserError("⛔ این ویدیو قابل دریافت نیست.")
-    return res
+        opts = _ydl_base(outdir)
+        opts.update({
+            "format": (
+                f"bv*[height<={max_h}][vcodec^=avc1]+ba[ext=m4a]"
+                f"/bv*[height<={max_h}]+ba/b[height<={max_h}]/b"
+            ),
+            "merge_output_format": "mp4",
+            "postprocessors": [{"key": "FFmpegVideoRemuxer", "preferedformat": "mp4"}],
+            "postprocessor_args": {"merger": ["-movflags", "+faststart"], "ffmpeg": ["-threads", "1"]},
+        })
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+        except yt_dlp.utils.DownloadError as e:
+            last_err = e
+            raise
+        res = Result()
+        vid = ""
+        oversize = False
+        for e in _entries(info):
+            for fp in _files_of(e):
+                p = Path(fp)
+                if not p.exists():
+                    continue
+                if p.stat().st_size > LIMIT:
+                    oversize = True
+                    continue
+                res.items.append(Item(
+                    "video", p, title=e.get("title") or "",
+                    duration=int(e.get("duration") or 0),
+                    width=int(e.get("width") or 0), height=int(e.get("height") or 0),
+                ))
+                vid = vid or e.get("id", "")
+            res.caption = res.caption or (e.get("title") or "")
+        if oversize:
+            continue  # کیفیت پایین‌تر
+        if not res.items:
+            raise UserError(f"⛔ این ویدیو بیش از {MAX_DURATION // 60} دقیقه است یا قابل دانلود نیست.")
+        res.vid = vid if "youtu" in url else ""
+        return res
+    raise UserError("⛔ حجم ویدیو حتی با کمترین کیفیت از سقف تلگرام بیشتر است.") from last_err
 
 
 def _artist_title(info: dict) -> tuple[str, str]:
@@ -620,75 +368,54 @@ def _artist_title(info: dict) -> tuple[str, str]:
     return artist.strip(), title.strip()
 
 
-MP3_LADDER = (320, 256, 192, 160, 128, 112, 96, 80, 64, 56, 48, 40, 32)
-
-
-def pick_mp3_bitrate(duration: int, limit: int) -> int:
-    """بالاترین بیت‌ریتی که یک فایل MP3 کامل را زیر سقف تلگرام جا می‌دهد."""
-    if duration <= 0:
-        return 320
-    for kbps in MP3_LADDER:
-        if duration * kbps * 1000 // 8 <= limit * 0.92:
-            return kbps
-    return MP3_LADDER[-1]
-
-
 def ytdlp_audio(url: str, outdir: str) -> Result:
-    """MP3 کامل (بدون محدودیت طول) با بالاترین کیفیت جا شده در سقف و سریع‌ترین انکود."""
+    """MP3 با کیفیت بالا (۳۲۰ و در صورت نیاز کمتر تا در سقف حجم بگنجد). ساندکلود: آهنگ یا آلبوم/ست."""
     is_set = "/sets/" in url and "soundcloud" in url
-    duration = 0 if is_set else _probe_duration(url)
-    kbps = pick_mp3_bitrate(duration, LIMIT)
-    for f in Path(outdir).glob("*"):
-        if f.is_file():
+    ladder = (320, 192, 128, 96)
+    for n, kbps in enumerate(ladder):
+        for f in Path(outdir).glob("*"):
             f.unlink(missing_ok=True)
-    opts = _ydl_base(outdir)
-    opts.update({
-        "outtmpl": f"{outdir}/%(autonumber)03d_%(id)s.%(ext)s",
-        "noplaylist": not is_set,
-        "format": "bestaudio/best",
-        "writethumbnail": True,
-        "postprocessor_args": {"ffmpeg": ["-threads", "2"]},
-        "postprocessors": [
-            {"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": str(kbps)},
-            {"key": "FFmpegThumbnailsConvertor", "format": "jpg", "when": "before_dl"},
-            {"key": "FFmpegMetadata", "add_metadata": True},
-            {"key": "EmbedThumbnail"},
-        ],
-    })
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=True)
-    entries = _entries(info)
-    mp3s = sorted(Path(outdir).glob("*.mp3"), key=natural_key)
-    if not mp3s:
-        raise UserError("⛔ صوت این محتوا قابل دریافت نیست.")
-    res = Result()
-    failed_oversize = False
-    for p in mp3s:
-        e = next((x for x in entries if x.get("id") and str(x["id"]) in p.name), entries[0])
-        artist, title = _artist_title(e)
-        _tag(p, artist, title)
-        if p.stat().st_size > LIMIT:
-            parts = split_file(p, LIMIT)
-            if not parts:
-                failed_oversize = True
+        opts = _ydl_base(outdir)
+        opts.update({
+            "outtmpl": f"{outdir}/%(autonumber)03d_%(id)s.%(ext)s",
+            "noplaylist": not is_set,
+            "format": "bestaudio/best",
+            "writethumbnail": True,
+            "postprocessor_args": {"ffmpeg": ["-threads", "1"]},
+            "postprocessors": [
+                {"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": str(kbps)},
+                {"key": "FFmpegThumbnailsConvertor", "format": "jpg", "when": "before_dl"},
+                {"key": "FFmpegMetadata", "add_metadata": True},
+                {"key": "EmbedThumbnail"},
+            ],
+        })
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+        mp3s = sorted(Path(outdir).glob("*.mp3"), key=natural_key)
+        if not mp3s:
+            raise UserError("⛔ این محتوا خیلی طولانی است یا صوتش قابل دریافت نیست.")
+        last = n == len(ladder) - 1
+        if not last and any(p.stat().st_size > LIMIT for p in mp3s):
+            continue
+        entries = _entries(info)
+        res = Result()
+        for p in mp3s:
+            if p.stat().st_size > LIMIT:
                 continue
-        else:
-            parts = [p]
-        for idx, part in enumerate(parts):
-            part_title = title if len(parts) == 1 else f"{title} ({idx + 1}/{len(parts)})"
-            res.items.append(Item("audio", part, title=part_title, performer=artist,
+            e = next((x for x in entries if x.get("id") and x["id"] in p.name), entries[0])
+            artist, title = _artist_title(e)
+            _tag(p, artist, title)
+            res.items.append(Item("audio", p, title=title, performer=artist,
                                   duration=int(e.get("duration") or 0)))
-    if not res.items:
-        if failed_oversize:
-            raise UserError("⛔ حجم فایل صوتی خیلی بیشتر از سقف تلگرام است.")
-        raise UserError("⛔ صوت این محتوا قابل دریافت نیست.")
-    res.cover = extract_cover(res.items[0].path)
-    if len(res.items) > 1:
-        res.caption = f"💿 {info.get('title') or ''}".strip()
-    else:
-        it = res.items[0]
-        res.caption = f"🎵 {it.performer} – {it.title}".strip(" –")
-    return res
+        if res.items:
+            res.cover = extract_cover(res.items[0].path)
+            if len(res.items) > 1:
+                res.caption = f"💿 {info.get('title') or ''}".strip()
+            else:
+                it = res.items[0]
+                res.caption = f"🎵 {it.performer} – {it.title}".strip(" –")
+            return res
+    raise UserError("⛔ حجم فایل صوتی از سقف تلگرام بیشتر است.")
 
 
 def extract_cover(path: Path) -> Path | None:
@@ -700,7 +427,7 @@ def extract_cover(path: Path) -> Path | None:
         out = path.with_suffix(".cover.jpg")
         out.write_bytes(pics[0].data)
         return _prepare_photo(out)
-    except Exception:  # noqa: BLE001
+    except Exception:
         log.debug("cover extraction failed", exc_info=True)
         return None
 
@@ -709,11 +436,11 @@ def _tag(path: Path, artist: str, title: str) -> None:
     try:
         try:
             tags = EasyID3(str(path))
-        except Exception:  # noqa: BLE001
+        except Exception:
             tags = EasyID3()
         tags["artist"], tags["title"] = artist, title
         tags.save(str(path))
-    except Exception:  # noqa: BLE001
+    except Exception:
         log.debug("tagging failed", exc_info=True)
 
 
@@ -725,11 +452,13 @@ def gallery_dl(url: str, outdir: str) -> Result:
     if DOWNLOAD_PROXY:
         cmd += ["--proxy", DOWNLOAD_PROXY]
     cmd.append(url)
-    code, _out, err = run_cmd(cmd, timeout=200)
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=240, env=subprocess_env())
     files = sorted((p for p in Path(outdir).iterdir() if p.is_file()), key=natural_key)
     res = Result()
     for p in files:
         ext = p.suffix.lower()
+        if p.stat().st_size > LIMIT:
+            continue
         if ext in VIDEO_EXT:
             res.items.append(Item("video", p))
         elif ext in IMAGE_EXT:
@@ -737,7 +466,7 @@ def gallery_dl(url: str, outdir: str) -> Result:
         elif ext == ".gif":
             res.items.append(Item("animation", p))
     if not res.items:
-        log.info("gallery-dl failed for %s (code %s): %s", url, code, (err or "")[-300:])
+        log.info("gallery-dl failed for %s: %s", url, (proc.stderr or "")[-300:])
         raise RuntimeError("gallery-dl: nothing downloaded")
     return res
 
@@ -756,317 +485,47 @@ def _prepare_photo(p: Path) -> Path:
             out = p.with_suffix(".conv.jpg")
             im.save(out, "JPEG", quality=95, optimize=True)
             return out
-    except Exception:  # noqa: BLE001
+    except Exception:
         return p
 
 
-# ───────────────────────────── اسپاتیفای ─────────────────────────────
-def _http_get(url: str, timeout: float = 8) -> str:
-    req = Request(url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"})
-    handlers = []
-    if DOWNLOAD_PROXY:
-        handlers.append(ProxyHandler({"http": DOWNLOAD_PROXY, "https": DOWNLOAD_PROXY}))
-    opener = build_opener(*handlers)
-    with opener.open(req, timeout=timeout) as r:
-        return r.read().decode("utf-8", "ignore")
-
-
-def _http_final_url(url: str, timeout: float = 8) -> str:
-    """لینک کوتاه (spotify.link) را تا آدرس نهایی دنبال می‌کند."""
-    req = Request(url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"})
-    handlers = []
-    if DOWNLOAD_PROXY:
-        handlers.append(ProxyHandler({"http": DOWNLOAD_PROXY, "https": DOWNLOAD_PROXY}))
-    opener = build_opener(*handlers)
-    try:
-        with opener.open(req, timeout=timeout) as r:
-            return r.geturl() or url
-    except Exception:  # noqa: BLE001
-        return url
-
-
-def _norm(s: str) -> str:
-    s = s.lower()
-    s = re.sub(r"\((feat|ft|with|from|remaster)[^)]*\)", " ", s)
-    s = re.sub(r"\[[^]]*\]", " ", s)
-    s = re.sub(r"[^a-z0-9\u0600-\u06ff ]+", " ", s)
-    return re.sub(r"\s+", " ", s).strip()
-
-
-SPOTIFY_RE = re.compile(
-    r"spotify\.com/(?:intl-[a-z-]+/)?(track|album|playlist|artist)/([A-Za-z0-9]+)")
-
-
-def _spotify_kind(url: str) -> tuple[str, str]:
-    """نوع لینک اسپاتیفای (track/album/playlist/artist) و شناسهٔ آن؛ لینک کوتاه هم باز می‌شود."""
-    m = SPOTIFY_RE.search(url)
-    if not m and "spotify.link" in url:
-        m = SPOTIFY_RE.search(_http_final_url(url))
-    return (m.group(1), m.group(2)) if m else ("", "")
-
-
-def _spotify_meta(url: str) -> dict:
-    """نام آهنگ، خواننده و مدت را از صفحهٔ عمومی اسپاتیفای می‌خواند (بدون API و کلید)."""
-    kind, sid = _spotify_kind(url)
-    if kind != "track":
-        return {}
-
-    def dec(x: str) -> str:
-        try:
-            return json.loads(f'"{x}"')
-        except Exception:  # noqa: BLE001
-            return x
-
-    # مسیر ۱: صفحهٔ embed (سریع و کامل: نام + همهٔ خواننده‌ها + مدت)
-    try:
-        page = _http_get(f"https://open.spotify.com/embed/track/{sid}", timeout=6)
-        mm = re.search(
-            r'"type":"track","name":"(.*?)","uri":"spotify:track:[^"]*","id":"[^"]*",'
-            r'"title":"(.*?)","artists":\[(.*?)\]', page,
-        )
-        if mm:
-            title = dec(mm.group(2))
-            artists = [dec(a) for a in re.findall(r'"name":"(.*?)"', mm.group(3))]
-            dm = re.search(r'"duration":(\d+)', page[mm.end():mm.end() + 800])
-            duration = int(dm.group(1)) // 1000 if dm else 0
-            return {"title": title, "artist": ", ".join(artists), "duration": duration}
-    except Exception:  # noqa: BLE001
-        log.info("spotify embed failed for %s", url, exc_info=True)
-    # مسیر ۲: صفحهٔ اصلی (og:title / og:description)
-    try:
-        page = _http_get(f"https://open.spotify.com/track/{sid}", timeout=6)
-        tm = re.search(r'<meta property="og:title" content="([^"]+)"', page)
-        dm = re.search(r'<meta property="og:description" content="([^"]+)"', page)
-        title = html.unescape(tm.group(1)) if tm else ""
-        artist = ""
-        if dm:
-            desc = html.unescape(dm.group(1))
-            am = re.search(r"Spotify\.\s*(.+?)\s*·", desc)
-            if am:
-                artist = am.group(1).strip()
-        if title:
-            return {"title": title, "artist": artist, "duration": 0}
-    except Exception:  # noqa: BLE001
-        log.info("spotify page failed for %s", url, exc_info=True)
-    # مسیر ۳: oembed
-    try:
-        ob = json.loads(_http_get("https://open.spotify.com/oembed?" + urlencode(
-            {"url": f"https://open.spotify.com/track/{sid}"}), timeout=6))
-        if ob.get("title"):
-            return {"title": ob["title"], "artist": "", "duration": 0}
-    except Exception:  # noqa: BLE001
-        pass
-    return {}
-
-
-def _match_score(nt: str, na: str, tn: str, an: str, want_dur: int, got_dur: int) -> float:
-    if not tn:
-        return 0.0
-    tsim = difflib.SequenceMatcher(None, nt, tn).ratio()
-    if nt and (nt in tn or tn in nt):
-        tsim = max(tsim, 0.90)
-    score = tsim
-    if na:
-        want, got = set(na.split()), set(an.split())
-        if want & got:
-            asim = len(want & got) / len(want)
-        else:
-            asim = difflib.SequenceMatcher(None, na, an).ratio()
-        if an and (na in an or an in na):
-            asim = max(asim, 0.85)
-        score = 0.65 * tsim + 0.35 * asim
-    if want_dur and got_dur:
-        diff = abs(want_dur - got_dur)
-        score += 0.05 if diff <= 5 else (-0.2 if diff > 25 else 0)
-    return score
-
-
-def _spotify_via_ytmusic(url: str, outdir: str, deadline: float) -> Result | None:
-    """بهترین مسیر: متادیتا از اسپاتیفای و دانلود صدا از یوتیوب با yt-dlp (سریع و مطمئن)."""
-    if deadline - time.monotonic() < 4:
-        return None
-    meta = _spotify_meta(url)
-    title, artist = meta.get("title") or "", meta.get("artist") or ""
-    if not title:
-        return None
-    duration = int(meta.get("duration") or 0)
-    query = f"{artist} {title}".strip()
-    base = _ydl_base(outdir)
-    search_opts = dict(base)
-    search_opts.update({"skip_download": True, "socket_timeout": 10})
-    try:
-        with yt_dlp.YoutubeDL(search_opts) as ydl:
-            sinfo = ydl.extract_info(f"ytsearch6:{query}", download=False)
-    except Exception:  # noqa: BLE001
-        log.info("ytmusic search failed for %s", url, exc_info=True)
-        return None
-    best, best_score = None, 0.0
-    nt, na = _norm(title), _norm(artist)
-    for e in _entries(sinfo):
-        tn = _norm(e.get("title") or "")
-        an = _norm((e.get("uploader") or e.get("channel") or "").replace(" - Topic", ""))
-        sc = _match_score(nt, na, tn, an, duration, int(e.get("duration") or 0))
-        if sc > best_score:
-            best, best_score = e, sc
-    if not best or best_score < 0.58:
-        log.info("ytmusic no good match for %s (best %.2f)", url, best_score)
-        return None
-    link = best.get("webpage_url") or (
-        f"https://www.youtube.com/watch?v={best.get('id')}" if best.get("id") else "")
-    if not link:
-        return None
-    if not duration:
-        duration = int(best.get("duration") or 0)
-    kbps = pick_mp3_bitrate(duration, LIMIT)
-    for f in Path(outdir).glob("*"):
-        if f.is_file():
-            f.unlink(missing_ok=True)
-    opts = _ydl_base(outdir)
-    opts.update({
-        "outtmpl": f"{outdir}/%(id)s.%(ext)s",
-        "format": "bestaudio/best",
-        "writethumbnail": True,
-        "postprocessor_args": {"ffmpeg": ["-threads", "2"]},
-        "postprocessors": [
-            {"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": str(kbps)},
-            {"key": "FFmpegThumbnailsConvertor", "format": "jpg", "when": "before_dl"},
-            {"key": "FFmpegMetadata", "add_metadata": True},
-            {"key": "EmbedThumbnail"},
-        ],
-    })
-    try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            ydl.extract_info(link, download=True)
-    except Exception:  # noqa: BLE001
-        log.info("ytmusic download failed for %s", url, exc_info=True)
-        return None
-    mp3s = sorted(Path(outdir).glob("*.mp3"), key=natural_key)
-    if not mp3s:
-        return None
-    p = mp3s[0]
-    if p.stat().st_size > LIMIT:
-        return None
-    _tag(p, artist, title)
-    res = Result(items=[Item("audio", p, title=title, performer=artist, duration=duration)])
-    res.cover = extract_cover(p)
-    res.caption = f"🎵 {artist} – {title}".strip(" –")
-    return res
-
-
-def _deezer_find(meta: dict) -> dict | None:
-    """جست‌وجوی هوشمند در دیزر: تطبیق نام/خواننده/مدت و انتخاب بهترین نتیجه."""
-    title, artist = meta.get("title") or "", meta.get("artist") or ""
-    if not title:
-        return None
-    queries = []
-    if artist:
-        queries.append(f'track:"{title}" artist:"{artist}"')
-    queries.append(f"{artist} {title}".strip())
-    data = None
-    for q in queries:
-        try:
-            data = json.loads(_http_get(
-                "https://api.deezer.com/search?" + urlencode({"q": q, "limit": 12}), timeout=6))
-            if (data or {}).get("data"):
-                break
-        except Exception:  # noqa: BLE001
-            log.info("deezer search failed", exc_info=True)
-        data = None
-    if not data:
-        return None
-    nt, na = _norm(title), _norm(artist)
-    best, best_score = None, 0.0
-    for tr in data.get("data") or []:
-        tn = _norm(tr.get("title") or "")
-        an = _norm((tr.get("artist") or {}).get("name") or "")
-        if not tn:
-            continue
-        score = _match_score(nt, na, tn, an, int(meta.get("duration") or 0),
-                             int(tr.get("duration") or 0))
-        if score > best_score:
-            best, best_score = tr, score
-    return best if best_score >= 0.72 else None
-
-
-def _deezer_download(track_id: int, outdir: str) -> None:
-    """دانلود MP3 320 از دیزر با کتابخانهٔ اختیاری deezspot و کوکی ARL."""
-    from deezspot.deezloader import DeeLogin  # نصب اختیاری؛ اگر نبود این مسیر رد می‌شود
-
-    dl = DeeLogin(arl=DEEZER_ARL, email="", password="", tags_separator=", ")
-    dl.download_trackdee(
-        link_track=f"https://www.deezer.com/track/{track_id}",
-        output_dir=outdir,
-        quality_download="MP3_320",
-        recursive_quality=True,
-        recursive_download=True,
-        not_interface=True,
-    )
-
-
-def _spotify_via_deezer(url: str, outdir: str, deadline: float) -> Result | None:
-    """مسیر جایگزین: آهنگ اسپاتیفای را در دیزر پیدا و مستقیم دانلود می‌کند."""
-    meta = _spotify_meta(url)
-    if not meta.get("title"):
-        return None
-    track = _deezer_find(meta)
-    if not track:
-        return None
-    sub = Path(outdir) / "deezer"
-    sub.mkdir(parents=True, exist_ok=True)
-    budget = max(3.0, min(15.0, deadline - time.monotonic()))
-    try:
-        DZ_POOL.submit(_deezer_download, int(track["id"]), str(sub)).result(timeout=budget)
-    except Exception:  # noqa: BLE001
-        log.info("deezer download failed for %s", url, exc_info=True)
-        return None
-    mp3s = sorted((p for p in sub.rglob("*.mp3") if p.stat().st_size > 0), key=natural_key)
-    if not mp3s:
-        return None
-    res = Result()
-    title = meta.get("title") or track.get("title") or "Audio"
-    artist = meta.get("artist") or (track.get("artist") or {}).get("name") or ""
-    for p in mp3s:
-        _tag(p, artist, title)
-        res.items.append(Item("audio", p, title=title, performer=artist,
-                              duration=int(meta.get("duration") or track.get("duration") or 0)))
-    res.cover = extract_cover(res.items[0].path)
-    res.caption = f"🎵 {artist} – {title}".strip(" –")
-    return res
-
-
-def _spotify_via_spotdl(url: str, outdir: str, timeout: float, is_album: bool) -> Result | None:
+def spotify_track(url: str, outdir: str) -> Result:
+    """تک‌آهنگ یا آلبوم اسپاتیفای (پلی‌لیست پشتیبانی نمی‌شود)."""
+    is_album = "/album/" in url
+    if not is_album and "/track/" not in url:
+        raise UserError("🎵 فقط لینک آهنگ یا آلبوم اسپاتیفای پشتیبانی می‌شود.")
     template = "{list-position} - {artists} - {title}.{output-ext}" if is_album \
         else "{artists} - {title}.{output-ext}"
     cmd = [
         sys.executable, "-m", "spotdl", "download", url,
         "--output", template, "--format", "mp3", "--bitrate", "320k", "--threads", "4",
+        # متادیتا از Spotify می‌آید، اما خودِ فایل صوتی را spotdl با جست‌وجو از یکی از این
+        # سه منبع پیدا می‌کند؛ اگر اولی (یوتیوب‌موزیک) جواب نداد یا سرور را مسدود کرده
+        # باشد، خودکار سراغ بعدی می‌رود (ساندکلود معمولاً همیشه جواب می‌دهد).
         "--audio", "youtube-music", "youtube", "soundcloud",
-        "--preload", "--max-retries", "2",
+        "--preload",          # لینک دانلود را زودتر آماده می‌کند تا سریع‌تر برسد
+        "--max-retries", "3",
     ]
-    if COOKIES:
+    if COOKIES:  # به جست‌وجوی یوتیوب داخل spotdl هم کمک می‌کند
         cmd += ["--cookie-file", COOKIES]
     if SPOTIFY_ID and SPOTIFY_SECRET:
+        # بدون --use-official-api این دو مقدار اصلاً نادیده گرفته می‌شوند
         cmd += ["--client-id", SPOTIFY_ID, "--client-secret", SPOTIFY_SECRET, "--use-official-api"]
-<<<<<<< HEAD
     budget = 45 if not is_album else min(1200, 45 * 10)  # حداکثر ~۴۵ ثانیه به ازای هر آهنگ
     try:
         proc = subprocess.run(cmd, cwd=outdir, capture_output=True, text=True,
                               timeout=budget, env=subprocess_env())
     except subprocess.TimeoutExpired:
         raise UserError("🎵 این آهنگ پیدا نشد (جست‌وجو بیش از حد طول کشید).") from None
-=======
-    try:
-        code, out, err = run_cmd(cmd, timeout=max(5.0, timeout), cwd=outdir)
-    except TimeoutError:
-        log.info("spotdl timed out for %s", url)
-        return None
->>>>>>> 36b80ceee0f0ed219777f188d98411d1c8fb231a
     mp3s = sorted(Path(outdir).glob("*.mp3"), key=natural_key)
     if not mp3s:
-        log.info("spotdl failed (code %s): %s", code, (err or out)[-400:])
-        return None
+        log.info("spotdl failed even with youtube-music/youtube/soundcloud fallback: %s",
+                 (proc.stderr or proc.stdout)[-800:])
+        raise RuntimeError("spotdl: nothing downloaded")
     res = Result()
     for path in mp3s:
+        if path.stat().st_size > LIMIT:
+            continue
         artist = title = ""
         duration = 0
         try:
@@ -1074,56 +533,24 @@ def _spotify_via_spotdl(url: str, outdir: str, timeout: float, is_album: bool) -
             duration = int(audio.info.length)
             artist = ", ".join(audio.get("artist", []))
             title = (audio.get("title") or [""])[0]
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass
         if not title:
             stem = re.sub(r"^\d+ - ", "", path.stem)
             artist, _, title = stem.partition(" - ")
-        if path.stat().st_size > LIMIT:
-            parts = split_file(path, LIMIT) or [path]
-        else:
-            parts = [path]
-        for idx, part in enumerate(parts):
-            if part.stat().st_size > LIMIT:
-                continue
-            part_title = title if len(parts) == 1 else f"{title} ({idx + 1}/{len(parts)})"
-            res.items.append(Item("audio", part, title=part_title, performer=artist, duration=duration))
+        res.items.append(Item("audio", path, title=title, performer=artist, duration=duration))
     if not res.items:
         raise UserError("⛔ حجم فایل‌ها از سقف تلگرام بیشتر است.")
     res.cover = extract_cover(res.items[0].path)
     first = res.items[0]
-    album_name = ""
+    album = ""
     if is_album:
         try:
-            album_name = (EasyID3(str(first.path)).get("album") or [""])[0]
-        except Exception:  # noqa: BLE001
+            album = (EasyID3(str(first.path)).get("album") or [""])[0]
+        except Exception:
             pass
-    res.caption = f"💿 {album_name}" if album_name else f"🎵 {first.performer} – {first.title}".strip(" –")
+    res.caption = f"💿 {album}" if album else f"🎵 {first.performer} – {first.title}".strip(" –")
     return res
-
-
-def spotify_track(url: str, outdir: str) -> Result:
-    """تک‌آهنگ: یوتیوب (سریع) → دیزر (اگر ARL باشد) → spotdl. آلبوم/پلی‌لیست: spotdl."""
-    kind, _sid = _spotify_kind(url)
-    if kind not in ("track", "album", "playlist"):
-        raise UserError("🎵 فقط لینک آهنگ، آلبوم یا پلی‌لیست اسپاتیفای پشتیبانی می‌شود.")
-    is_collection = kind in ("album", "playlist")
-    deadline = time.monotonic() + (180 if is_collection else SPOTIFY_TIMEOUT)
-    if not is_collection:
-        res = _spotify_via_ytmusic(url, outdir, deadline)
-        if res:
-            return res
-        if DEEZER_ARL:
-            res = _spotify_via_deezer(url, outdir, deadline)
-            if res:
-                return res
-    remaining = deadline - time.monotonic()
-    if remaining < 3:
-        raise UserError("🎵 آهنگ پیدا نشد.")
-    res = _spotify_via_spotdl(url, outdir, remaining, is_collection)
-    if res:
-        return res
-    raise UserError("🎵 آلبوم پیدا نشد." if is_collection else "🎵 آهنگ پیدا نشد.")
 
 
 def has_audio(path: Path) -> bool:
@@ -1133,7 +560,7 @@ def has_audio(path: Path) -> bool:
              "stream=index", "-of", "csv=p=0", str(path)],
             capture_output=True, text=True, timeout=20).stdout
         return bool(out.strip())
-    except Exception:  # noqa: BLE001
+    except Exception:
         return True
 
 
@@ -1175,14 +602,13 @@ def _fetch(url: str, plat: str, outdir: str) -> Result:
 
 
 # رشته‌های سبک برای فهمیدن اینکه مشکل از سمت سرور/شبکه بوده یا خودِ محتوا قابل دریافت نیست
+# (فقط مقایسهٔ متنی است؛ هیچ تماس یا پردازش اضافه‌ای به بات اضافه نمی‌کند)
 _NETWORK_HINTS = (
     "timed out", "timeout", "connection reset", "connection aborted", "connection refused",
     "temporary failure", "name or service not known", "getaddrinfo failed", "could not connect",
     "network is unreachable", "502", "503", "504", "ssl", "tunnel connection failed", "proxy",
     "remote end closed",
 )
-_YT_BLOCK_HINTS = ("sign in to confirm", "not a bot", "confirm you", "http error 403", "429",
-                   "too many requests", "failed to extract", "unable to extract")
 
 
 def friendly_error(e: Exception, plat: str, url: str = "") -> str:
@@ -1198,8 +624,6 @@ def friendly_error(e: Exception, plat: str, url: str = "") -> str:
     if plat in ("instagram", "x") and any(k in s for k in ("login", "cookie", "private", "rate-limit", "nothing downloaded")):
         return ("🔒 این پست خصوصی است یا اینستاگرام/ایکس برای دانلود نیاز به ورود دارد.\n"
                 "ادمین ربات باید فایل کوکی (COOKIES_FILE) را تنظیم کند.")
-    if plat == "youtube" and any(k in s for k in _YT_BLOCK_HINTS):
-        return "🌐 سرور موقتاً از طرف یوتیوب محدود شده (نیاز به ورود/تأیید ربات). چند لحظه بعد دوباره امتحان کن."
     if "private" in s or "sign in" in s or "login" in s:
         return "🔒 این محتوا خصوصی است و قابل دریافت نیست."
     if "unavailable" in s or "not available" in s or "404" in s:
@@ -1228,7 +652,7 @@ async def tg_retry(fn, tries: int = 4):
 def ask_keyboard(req_id: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[[
         InlineKeyboardButton(text="🎬 ویدیو", callback_data=f"dl:video:{req_id}"),
-        InlineKeyboardButton(text="🎵 MP3 (صوت)", callback_data=f"dl:audio:{req_id}"),
+        InlineKeyboardButton(text="🎵 اول MP3 صدا", callback_data=f"dl:audio:{req_id}"),
     ]])
 
 
@@ -1316,7 +740,8 @@ async def send_group(msg: Message, chunk: list, caption: str) -> list[dict]:
 
 
 async def send_audio_group(msg: Message, chunk: list, caption: str) -> list[dict]:
-    """آلبوم موزیک (حداکثر ۱۰ مورد) را یک‌جا می‌فرستد."""
+    """آلبوم موزیک (حداکثر ۱۰ مورد) را یک‌جا می‌فرستد؛ به‌جای N درخواست جدا به تلگرام،
+    فقط یک درخواست — برای آلبوم‌های اسپاتیفای/ساندکلود، سرعت ارسال را چند برابر می‌کند."""
     media = []
     for i, it in enumerate(chunk):
         cap = caption if i == 0 else None
@@ -1374,40 +799,12 @@ async def deliver(msg: Message, items: list, caption: str, kb=None) -> list[dict
 
 
 # ───────────────────────────── منطق اصلی ─────────────────────────────
-def is_group_message(message: Message) -> bool:
-    return message.chat.type != "private"
-
-
-def chat_lock(chat_id: int) -> asyncio.Lock:
-    """قفل هر چت: لینک‌های یک چت به ترتیب می‌روند، چت‌های مختلف همزمان."""
-    lk = CHAT_LOCKS.get(chat_id)
-    if lk is None:
-        lk = CHAT_LOCKS[chat_id] = asyncio.Lock()
-    return lk
-
-
-async def _run_fetch(url: str, plat: str, tmp: str) -> Result:
-    sem = HEAVY if plat in ("spotify", "soundcloud") else SEM
-    async with sem:
-        return await asyncio.wait_for(asyncio.to_thread(fetch, url, plat, tmp), JOB_TIMEOUT)
-
-
 async def process(message: Message, url: str, plat: str) -> None:
-<<<<<<< HEAD
     async with chat_lock(message.chat.id):  # به ترتیب همون چت، یکی‌یکی
         await _process(message, url, plat)
 
 
 async def _process(message: Message, url: str, plat: str) -> None:
-=======
-    """درخواست لینک را داخل نوبت همان چت پردازش می‌کند."""
-    async with chat_lock(message.chat.id):
-        await _process_locked(message, url, plat)
-
-
-async def _process_locked(message: Message, url: str, plat: str) -> None:
-    group = is_group_message(message)
->>>>>>> 36b80ceee0f0ed219777f188d98411d1c8fb231a
     key = f"{plat}:{clean_url(url, plat)}"
 
     cached = cache_get(key)
@@ -1416,19 +813,18 @@ async def _process_locked(message: Message, url: str, plat: str) -> None:
             kb = mp3_keyboard(cached["vid"]) if cached.get("vid") else None
             await deliver(message, cached["items"], cached["caption"], kb)
             return
-        except Exception:  # noqa: BLE001
+        except TelegramAPIError:
             log.info("stale cache for %s", key)
             cache_del(key)
 
     uid = message.from_user.id if message.from_user else message.chat.id
     if USER_ACTIVE.get(uid, 0) >= MAX_PER_USER:
-        if not group:
-            await message.reply("⏳ چند درخواست قبلی‌ات هنوز در حال انجام است. کمی صبر کن و بعد دوباره بفرست.")
+        await message.reply("⏳ چند درخواست قبلی‌ات هنوز در حال انجام است. کمی صبر کن و بعد دوباره بفرست.")
         return
 
-    # اگر همین لینک همین الان در چت دیگری در حال دانلود است، دوباره دانلود نمی‌کنیم
+    # اگر همین لینک همین الان توسط کس دیگری در حال دانلود است، دوباره دانلود نمی‌کنیم
     if key in INFLIGHT:
-        status = None if group else await message.reply("⏳ در حال آماده‌سازی…")
+        status = await message.reply("⏳ همین لینک در حال آماده‌سازی است…")
         try:
             await asyncio.wait_for(asyncio.shield(INFLIGHT[key]), 1200)
         except Exception:  # noqa: BLE001
@@ -1436,32 +832,22 @@ async def _process_locked(message: Message, url: str, plat: str) -> None:
         cached = cache_get(key)
         if cached:
             kb = mp3_keyboard(cached["vid"]) if cached.get("vid") else None
-            try:
-                await deliver(message, cached["items"], cached["caption"], kb)
-            except Exception:  # noqa: BLE001
-                log.exception("deliver after inflight failed")
-            if status:
-                await status.delete()
-        elif status:
+            await deliver(message, cached["items"], cached["caption"], kb)
+            await status.delete()
+        else:
             await status.edit_text("❌ دریافت نشد. دوباره امتحان کن.")
         return
 
     fut: asyncio.Future = asyncio.get_running_loop().create_future()
     INFLIGHT[key] = fut
     USER_ACTIVE[uid] = USER_ACTIVE.get(uid, 0) + 1
-    status = None
+    status = await message.reply(f"⏳ در حال دریافت از {PLATFORM_NAMES[plat]}…")
+    await message.bot.send_chat_action(message.chat.id, ChatAction.UPLOAD_DOCUMENT)
     tmp = tempfile.mkdtemp(prefix="simfa_")
     try:
-<<<<<<< HEAD
         sem = HEAVY if plat in ("spotify", "soundcloud") else SEM
         async with sem:
             res = await asyncio.wait_for(asyncio.to_thread(fetch, url, plat, tmp), STUCK_TIMEOUT)
-=======
-        if not group:
-            status = await message.reply("⏳ در حال دریافت…")
-            await message.bot.send_chat_action(message.chat.id, ChatAction.UPLOAD_DOCUMENT)
-        res = await _run_fetch(url, plat, tmp)
->>>>>>> 36b80ceee0f0ed219777f188d98411d1c8fb231a
         caption = make_caption(res.caption) if res.caption else make_caption("")
         items = res.items
         if res.cover:  # اول کاور (به‌صورت عکس)، بعد موزیک
@@ -1469,17 +855,8 @@ async def _process_locked(message: Message, url: str, plat: str) -> None:
         kb = mp3_keyboard(res.vid) if res.vid else None
         records = await deliver(message, items, caption, kb)
         cache_put(key, {"items": records, "caption": caption, "vid": res.vid})
-        if status:
-            await status.delete()
-    except asyncio.TimeoutError:
-        log.info("job timed out silently for %s (%ss)", url, JOB_TIMEOUT)
-        if status:
-            try:
-                await status.delete()
-            except TelegramAPIError:
-                pass
+        await status.delete()
     except UserError as e:
-<<<<<<< HEAD
         await status.edit_text(str(e))
     except asyncio.TimeoutError:
         log.warning("timed out (>%ss), giving up silently: %s", STUCK_TIMEOUT, url)
@@ -1487,27 +864,12 @@ async def _process_locked(message: Message, url: str, plat: str) -> None:
             await status.delete()
         except TelegramAPIError:
             pass
-=======
-        if status:
-            await status.edit_text(str(e))
-        else:
-            try:
-                await message.reply(str(e))
-            except TelegramAPIError:
-                pass
->>>>>>> 36b80ceee0f0ed219777f188d98411d1c8fb231a
     except Exception as e:  # noqa: BLE001
         log.exception("failed %s", url)
-        if status:
-            try:
-                await status.edit_text(friendly_error(e, plat, url))
-            except TelegramAPIError:
-                pass
-        else:
-            try:
-                await message.reply(friendly_error(e, plat, url))
-            except TelegramAPIError:
-                pass
+        try:
+            await status.edit_text(friendly_error(e, plat, url))
+        except TelegramAPIError:
+            pass
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
         USER_ACTIVE[uid] = max(0, USER_ACTIVE.get(uid, 1) - 1)
@@ -1517,7 +879,6 @@ async def _process_locked(message: Message, url: str, plat: str) -> None:
 
 
 async def process_audio_first(message: Message, url: str, plat: str) -> None:
-<<<<<<< HEAD
     """صدای لینک را (اگر داشت) اول به‌صورت MP3 می‌فرستد، بعد ویدیوی اصلی را هم می‌فرستد.
     اگر پست اصلاً صدا/ویدیو نداشت (مثلاً آلبوم عکس بود)، این مرحله را بی‌سروصدا رد می‌کند.
     هر دو مرحله زیر یک قفلِ چت انجام می‌شوند تا لینکِ بعدیِ همان چت وسط این دو تا نیاید."""
@@ -1534,84 +895,15 @@ async def process_audio_first(message: Message, url: str, plat: str) -> None:
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
         await _process(message, url, plat)
-=======
-    """گزینهٔ MP3: فقط فایل صوتی کامل را می‌فرستد (نه ویدیو)."""
-    group = is_group_message(message)
-    key = f"ytaudio:{clean_url(url, plat)}"
-    async with chat_lock(message.chat.id):
-        cached = cache_get(key)
-        if cached:
-            try:
-                await deliver(message, cached["items"], cached["caption"])
-                return
-            except Exception:  # noqa: BLE001
-                cache_del(key)
-        tmp = tempfile.mkdtemp(prefix="simfa_aud_")
-        status = None
-        try:
-            if not group:
-                status = await message.reply("⏳ در حال ساخت MP3…")
-            async with HEAVY:
-                res = await asyncio.wait_for(asyncio.to_thread(ytdlp_audio, url, tmp), JOB_TIMEOUT)
-            caption = make_caption(res.caption) if res.caption else make_caption("")
-            records = await deliver(message, res.items, caption)
-            cache_put(key, {"items": records, "caption": caption})
-            if status:
-                await status.delete()
-        except asyncio.TimeoutError:
-            log.info("audio job timed out silently for %s", url)
-            if status:
-                try:
-                    await status.delete()
-                except TelegramAPIError:
-                    pass
-        except UserError as e:
-            if status:
-                await status.edit_text(str(e))
-            else:
-                try:
-                    await message.reply(str(e))
-                except TelegramAPIError:
-                    pass
-        except Exception as e:  # noqa: BLE001
-            log.exception("audio failed %s", url)
-            if status:
-                try:
-                    await status.edit_text(friendly_error(e, plat, url))
-                except TelegramAPIError:
-                    pass
-            else:
-                try:
-                    await message.reply(friendly_error(e, plat, url))
-                except TelegramAPIError:
-                    pass
-        finally:
-            shutil.rmtree(tmp, ignore_errors=True)
->>>>>>> 36b80ceee0f0ed219777f188d98411d1c8fb231a
 
 
 async def process_mp3(call: CallbackQuery, vid: str) -> None:
     url = f"https://www.youtube.com/watch?v={vid}"
     key = f"ytmp3:{vid}"
     msg = call.message
-    if msg is None:
-        return
-    group = is_group_message(msg)
-    async with chat_lock(msg.chat.id):
-        cached = cache_get(key)
-        if cached:
-            try:
-                await deliver(msg, cached["items"], "")
-                return
-            except Exception:  # noqa: BLE001
-                cache_del(key)
-        status = None
-        if not group:
-            status = await msg.answer("⏳ در حال ساخت MP3…")
-            await msg.bot.send_chat_action(msg.chat.id, ChatAction.UPLOAD_DOCUMENT)
-        tmp = tempfile.mkdtemp(prefix="simfa_")
+    cached = cache_get(key)
+    if cached:
         try:
-<<<<<<< HEAD
             await deliver(msg, cached["items"], "")
             return
         except TelegramAPIError:
@@ -1639,44 +931,198 @@ async def process_mp3(call: CallbackQuery, vid: str) -> None:
         await status.edit_text(friendly_error(e, "youtube"))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-=======
-            async with HEAVY:
-                res = await asyncio.wait_for(asyncio.to_thread(ytdlp_audio, url, tmp), JOB_TIMEOUT)
-            caption = f"🤖 @{BOT_USERNAME}" if BOT_USERNAME else ""
-            records = await deliver(msg, res.items, caption)
-            cache_put(key, {"items": records})
-            if status:
-                await status.delete()
-        except asyncio.TimeoutError:
-            log.info("mp3 job timed out silently for %s", vid)
-            if status:
-                try:
-                    await status.delete()
-                except TelegramAPIError:
-                    pass
-        except UserError as e:
-            if status:
-                await status.edit_text(str(e))
-            else:
-                try:
-                    await msg.reply(str(e))
-                except TelegramAPIError:
-                    pass
-        except Exception as e:  # noqa: BLE001
-            log.exception("mp3 failed %s", vid)
-            if status:
-                try:
-                    await status.edit_text(friendly_error(e, "youtube"))
-                except TelegramAPIError:
-                    pass
-            else:
-                try:
-                    await msg.reply(friendly_error(e, "youtube"))
-                except TelegramAPIError:
-                    pass
-        finally:
-            shutil.rmtree(tmp, ignore_errors=True)
->>>>>>> 36b80ceee0f0ed219777f188d98411d1c8fb231a
+
+
+
+# ───────────────────────────── قابلیت گیف (فقط پیوی خودِ بات) ─────────────────────────────
+GIF_PENDING: dict[str, dict] = {}   # req_id -> {"path", "chat_id", "w", "h", "ts"}
+AWAITING_TEXT: dict[int, str] = {}  # chat_id -> req_id (منتظر متنیم که کاربر برای این گیف بفرسته)
+
+
+def _probe_wh(path: Path) -> tuple[int, int]:
+    try:
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+             "stream=width,height", "-of", "csv=s=x:p=0", str(path)],
+            capture_output=True, text=True, timeout=10).stdout.strip()
+        w, h = out.split("x")
+        return int(w), int(h)
+    except Exception:
+        return (480, 480)
+
+
+def _scale_filter() -> str:
+    # بزرگ‌ترین ضلع را به GIF_MAX_SIDE می‌رساند؛ کوچک‌تر از آن را دست نمی‌زند؛ ابعاد را زوج می‌کند
+    return (f"scale='if(gt(iw,ih),min(iw,{GIF_MAX_SIDE}),-2)':"
+            f"'if(gt(iw,ih),-2,min(ih,{GIF_MAX_SIDE}))'")
+
+
+def make_gif(src: Path, outdir: str, is_photo: bool) -> Path:
+    """عکس یا ویدیو را به یک mp4 بی‌صدا و کوتاه (گیف تلگرامی) تبدیل می‌کند — بدون انکود سنگین."""
+    out = Path(outdir) / "gif.mp4"
+    base = [
+        "ffmpeg", "-y", "-v", "error",
+        *(["-loop", "1", "-t", str(GIF_PHOTO_SEC)] if is_photo else ["-t", str(GIF_VIDEO_SEC)]),
+        "-i", str(src),
+        "-vf", _scale_filter(),
+        "-an", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28",
+        "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(out),
+    ]
+    subprocess.run(base, check=True, capture_output=True, text=True, timeout=60)
+    return out
+
+
+def _wrap_fit(draw: ImageDraw.ImageDraw, font: ImageFont.FreeTypeFont, text: str, max_w: int) -> list[str]:
+    words, lines, cur = text.split(" "), [], ""
+    for w in words:
+        trial = f"{cur} {w}".strip()
+        if draw.textlength(trial, font=font) <= max_w or not cur:
+            cur = trial
+        else:
+            lines.append(cur)
+            cur = w
+    if cur:
+        lines.append(cur)
+    return lines
+
+
+def _draw_mixed(draw: ImageDraw.ImageDraw, xy: tuple, line: str, size: int,
+                 font_text: ImageFont.FreeTypeFont, fill) -> None:
+    """هر خط را می‌کشد: اموجی‌ها با فونت رنگی، بقیه با فونت فارسی/لاتین — پشت سر هم."""
+    x, y = xy
+    pos = 0
+    spans = sorted(emoji_lib.emoji_list(line), key=lambda m: m["match_start"])
+    for m in spans:
+        if m["match_start"] > pos:
+            chunk = line[pos:m["match_start"]]
+            draw.text((x, y), chunk, font=font_text, fill=fill)
+            x += draw.textlength(chunk, font=font_text)
+        try:
+            font_e = ImageFont.truetype(FONT_EMOJI, 109)
+            draw.text((x, y - 35), m["emoji"], font=font_e, embedded_color=True)
+            x += size * 1.15
+        except Exception:
+            pass
+        pos = m["match_end"]
+    if pos < len(line):
+        chunk = line[pos:]
+        draw.text((x, y), chunk, font=font_text, fill=fill)
+
+
+def render_overlay(text: str, w: int, h: int) -> Path:
+    """متن (فارسی/انگلیسی/ایموجی) را روی یک PNG شفاف به اندازهٔ دقیقِ خودش می‌چیند، پایین کادر."""
+    reshaped = arabic_reshaper.reshape(text)
+    display = get_display(reshaped)
+    lines_src = display.split("\n") or [display]
+
+    max_text_w = int(w * 0.9)
+    size = max(18, int(h * 0.11))
+    img = ImageDraw.Draw(Image.new("RGB", (10, 10)))  # فقط برای اندازه‌گیری متن
+    wrapped: list[str] = []
+    while size > 14:
+        font = ImageFont.truetype(FONT_TEXT, size)
+        wrapped = []
+        for src_line in lines_src:
+            wrapped += _wrap_fit(img, font, src_line, max_text_w)
+        total_h = len(wrapped) * int(size * 1.35)
+        if total_h <= h * 0.35 and all(img.textlength(l, font=font) <= max_text_w for l in wrapped):
+            break
+        size -= 2
+
+    font = ImageFont.truetype(FONT_TEXT, size)
+    line_h = int(size * 1.35)
+    block_h = len(wrapped) * line_h
+    pad = int(size * 0.5)
+
+    overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    od = ImageDraw.Draw(overlay)
+    band_top = h - block_h - 2 * pad - 10
+    od.rectangle([0, band_top, w, h], fill=(0, 0, 0, 140))
+    y = band_top + pad
+    for line in wrapped:
+        tw = od.textlength(line, font=font)
+        x = (w - tw) / 2
+        _draw_mixed(od, (x, y), line, size, font, "white")
+        y += line_h
+
+    out = Path(tempfile.mkdtemp(prefix="simfa_txt_")) / "overlay.png"
+    overlay.save(out)
+    return out
+
+
+def burn_text(src: Path, text: str, outdir: str) -> Path:
+    w, h = _probe_wh(src)
+    overlay = render_overlay(text, w, h)
+    out = Path(outdir) / "gif_text.mp4"
+    try:
+        subprocess.run([
+            "ffmpeg", "-y", "-v", "error", "-i", str(src), "-i", str(overlay),
+            "-filter_complex", "overlay=0:0",
+            "-an", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28",
+            "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(out),
+        ], check=True, capture_output=True, text=True, timeout=60)
+    finally:
+        shutil.rmtree(overlay.parent, ignore_errors=True)
+    return out
+
+
+def gif_text_keyboard(req_id: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="➕ افزودن متن", callback_data=f"gtx:{req_id}")
+    ]])
+
+
+def gif_pending_add(path: Path, chat_id: int) -> str:
+    now = time.time()
+    for rid, v in list(GIF_PENDING.items()):  # پاک‌سازی موارد کهنه (بیش از ۱ ساعت)
+        if now - v["ts"] > 3600:
+            Path(v["path"]).unlink(missing_ok=True)
+            GIF_PENDING.pop(rid, None)
+    req_id = uuid.uuid4().hex[:10]
+    GIF_PENDING[req_id] = {"path": path, "chat_id": chat_id, "ts": now}
+    return req_id
+
+
+async def handle_media_to_gif(message: Message) -> None:
+    """عکس/ویدیوی پیویِ خودِ بات را به گیف تبدیل می‌کند — کاملاً جدا از صفِ دانلود."""
+    is_photo = bool(message.photo)
+    tg_file = message.photo[-1] if is_photo else message.video
+    if tg_file is None:
+        return
+    tmp = tempfile.mkdtemp(prefix="simfa_g_")
+    try:
+        src = Path(tmp) / ("in.jpg" if is_photo else "in.mp4")
+        await message.bot.download(tg_file, destination=src)
+        async with GIF_SEM:
+            out = await asyncio.wait_for(asyncio.to_thread(make_gif, src, tmp, is_photo), 60)
+        perm = Path(tempfile.mkdtemp(prefix="simfa_gkeep_")) / "gif.mp4"
+        shutil.copy(out, perm)
+        req_id = gif_pending_add(perm, message.chat.id)
+        await message.answer_animation(FSInputFile(perm), reply_markup=gif_text_keyboard(req_id))
+    except Exception:  # noqa: BLE001
+        log.exception("gif conversion failed")
+        await message.answer("❌ تبدیل به گیف انجام نشد.")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+async def handle_gif_text(message: Message, req_id: str) -> None:
+    entry = GIF_PENDING.pop(req_id, None)
+    if not entry:
+        await message.answer("⌛ این گیف دیگر در دسترس نیست؛ یک عکس/ویدیوی جدید بفرست.")
+        return
+    src = Path(entry["path"])
+    tmp = tempfile.mkdtemp(prefix="simfa_gt_")
+    try:
+        async with GIF_SEM:
+            out = await asyncio.wait_for(asyncio.to_thread(burn_text, src, message.text, tmp), 30)
+        await message.answer_animation(FSInputFile(out))
+    except Exception:  # noqa: BLE001
+        log.exception("burning text on gif failed")
+        await message.answer("❌ اضافه‌کردن متن انجام نشد.")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+        shutil.rmtree(src.parent, ignore_errors=True)
 
 
 WELCOME = (
@@ -1684,7 +1130,8 @@ WELCOME = (
     "لینک رو بفرست، محتوا رو همون لحظه تحویل بگیر:\n"
     "▫️ یوتیوب\n▫️ اینستاگرام\n▫️ تیک‌تاک\n▫️ پینترست\n▫️ ایکس (توییتر)\n"
     "▫️ اسپاتیفای (آهنگ و آلبوم)\n▫️ ساندکلود (آهنگ و آلبوم)\n\n"
-    "برای لینک یوتیوب، زیر ویدیو دکمهٔ دریافت MP3 هم می‌آید 🎵\n\n"
+    "برای لینک یوتیوب، زیر ویدیو دکمهٔ دریافت MP3 هم می‌آید 🎵\n"
+    "یک عکس یا ویدیو هم برام بفرست، گیف تلگرامیش رو می‌سازم (می‌تونی روش متن هم بذاری) 🖼️\n\n"
     "⚠️ این ربات مخصوص گروه Simfa است.\n"
     "✅ شما در لیست قرار دارید، Sorta به شما خوش‌آمد می‌گه :)"
 )
@@ -1702,6 +1149,8 @@ async def main() -> None:
         except OSError:
             pass
     kwargs: dict = {"timeout": 900}
+    if API_SERVER:
+        kwargs["api"] = TelegramAPIServer.from_base(API_SERVER, is_local=True)
     if PROXY:
         kwargs["proxy"] = PROXY
     session = AiohttpSession(**kwargs)
@@ -1709,7 +1158,8 @@ async def main() -> None:
     dp = Dispatcher()
 
     async def acl_mw(handler, event, data):
-        """هر کسی که مجاز نیست کاملاً نادیده گرفته می‌شود، جز وقتی /start بزند."""
+        """هر کسی که مجاز نیست کاملاً نادیده گرفته می‌شود، جز وقتی /start بزند که یک
+        پیام کوتاه می‌بیند (ربات برای بقیهٔ پیام‌هایش همچنان «مرده» به نظر می‌رسد)."""
         if isinstance(event, CallbackQuery):
             chat_id = event.message.chat.id if event.message else None
             uid = event.from_user.id if event.from_user else None
@@ -1800,31 +1250,29 @@ async def main() -> None:
     async def help_(m: Message):
         await m.answer(WELCOME)
 
-    @dp.message(F.text | F.caption)
+    @dp.message((F.photo | F.video) & (F.chat.type == "private"))
+    async def on_media(m: Message):
+        asyncio.create_task(handle_media_to_gif(m))
+
+    @dp.message(F.text)
     async def on_text(m: Message):
-        text = m.text or m.caption or ""
-        urls = URL_RE.findall(text)
+        if m.chat.type == "private" and m.chat.id in AWAITING_TEXT:
+            req_id = AWAITING_TEXT.pop(m.chat.id)
+            asyncio.create_task(handle_gif_text(m, req_id))
+            return
+        urls = URL_RE.findall(m.text or "")
         found = False
         for u in dict.fromkeys(urls):  # بدون تکرار، با حفظ ترتیب
             plat = platform_of(u)
             if not plat:
                 continue
             found = True
-<<<<<<< HEAD
             if plat in NEEDS_ASK and not is_short(u):
                 req_id = pending_add(u, plat, m)
                 await m.reply("ویدیو می‌خوای یا اول MP3 صداش؟", reply_markup=ask_keyboard(req_id))
             else:  # استوری، اسپاتیفای، ساندکلود: مستقیم
                 asyncio.create_task(process(m, u, plat))
         if not found and m.chat.type == "private":
-=======
-            if needs_choice(u, plat):
-                req_id = pending_add(u, plat, m)
-                await m.reply("🎬 ویدیو یا 🎵 MP3؟", reply_markup=ask_keyboard(req_id))
-            else:  # شورت یوتیوب، استوری، بقیه پلتفرم‌ها، اسپاتیفای، ساندکلود: مستقیم
-                asyncio.create_task(process(m, u, plat))
-        if not found and not is_group_message(m) and m.text:
->>>>>>> 36b80ceee0f0ed219777f188d98411d1c8fb231a
             await m.answer("🔗 یک لینک از یوتیوب، اینستاگرام، تیک‌تاک، پینترست، ایکس، اسپاتیفای یا ساندکلود بفرست.")
 
     @dp.callback_query(F.data.startswith("dl:"))
@@ -1836,7 +1284,7 @@ async def main() -> None:
             await call.answer("⌛ این درخواست منقضی شده. لینک را دوباره بفرست.", show_alert=True)
             return
         url, plat, orig_message = entry
-        await call.answer("⏳" if choice == "audio" else "🎬")
+        await call.answer("⏳ در حال آماده‌سازی…")
         try:
             await call.message.edit_reply_markup(reply_markup=None)
         except TelegramAPIError:
@@ -1845,6 +1293,16 @@ async def main() -> None:
             asyncio.create_task(process_audio_first(orig_message, url, plat))
         else:
             asyncio.create_task(process(orig_message, url, plat))
+
+    @dp.callback_query(F.data.startswith("gtx:"))
+    async def on_gtx(call: CallbackQuery):
+        req_id = call.data.split(":", 1)[1]
+        if req_id not in GIF_PENDING:
+            await call.answer("⌛ این گیف دیگر در دسترس نیست.", show_alert=True)
+            return
+        AWAITING_TEXT[call.message.chat.id] = req_id
+        await call.answer()
+        await call.message.answer("متنت رو بفرست (فارسی/انگلیسی/ایموجی):")
 
     @dp.callback_query(F.data.startswith("mp3:"))
     async def on_mp3(call: CallbackQuery):
@@ -1859,7 +1317,7 @@ async def main() -> None:
     me = await bot.get_me()
     BOT_USERNAME = me.username or ""
     log.info("Simfa Down started as @%s", BOT_USERNAME)
-    await bot.delete_webhook(drop_pending_updates=True)
+    await bot.delete_webhook(drop_pending_updates=False)
     await dp.start_polling(bot, allowed_updates=["message", "callback_query", "my_chat_member"])
 
 
